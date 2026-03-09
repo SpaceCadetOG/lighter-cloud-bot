@@ -6,13 +6,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	adapterlighter "github.com/SpaceCadetOG/lighter-cloud-bot/backend/adapters/lighter"
+	"github.com/SpaceCadetOG/lighter-cloud-bot/backend/internal/inplay"
 	internal "github.com/SpaceCadetOG/lighter-cloud-bot/backend/internal/lighter"
+	"github.com/SpaceCadetOG/lighter-cloud-bot/backend/internal/livelite"
+	"github.com/SpaceCadetOG/lighter-cloud-bot/backend/internal/market"
 	"github.com/gorilla/websocket"
 	"github.com/joho/godotenv"
 )
@@ -128,8 +136,9 @@ type OrderRequest struct {
 	ReduceOnly    bool     `json:"reduce_only"`
 	ClientID      string   `json:"client_id"`
 
-	StopLoss   *float64 `json:"stop_loss,omitempty"`
-	TakeProfit *float64 `json:"take_profit,omitempty"`
+	StopLoss    *float64 `json:"stop_loss,omitempty"`
+	TakeProfit  *float64 `json:"take_profit,omitempty"`
+	TakeProfit2 *float64 `json:"take_profit_2,omitempty"`
 }
 
 type OrderResponse struct {
@@ -142,13 +151,45 @@ type OrderResponse struct {
 // ---------- Helpers ----------
 
 func loadEnv() {
-	if err := godotenv.Load(); err != nil {
-		log.Println("No .env file found (or failed to load):", err)
-	} else {
-		log.Println(".env loaded successfully")
+	candidates := []string{
+		".env",
+		filepath.Join("backend", ".env"),
+		filepath.Join("..", ".env"),
+	}
+
+	loaded := false
+	for _, candidate := range candidates {
+		if _, err := os.Stat(candidate); err != nil {
+			continue
+		}
+		if err := godotenv.Load(candidate); err != nil {
+			log.Printf("failed to load %s: %v", candidate, err)
+			continue
+		}
+		log.Printf(".env loaded from %s", candidate)
+		loaded = true
+	}
+
+	if !loaded {
+		log.Println("No .env file found in .env, backend/.env, or ../.env")
 	}
 }
 
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Dev: Next.js runs on 3000
+		w.Header().Set("Access-Control-Allow-Origin", "http://localhost:3000")
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization")
+
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -202,65 +243,440 @@ func fetchFundingMap(ctx context.Context, lc *internal.LighterClient) (map[strin
 }
 
 // Combine orderBookDetails + exchangeStats + funding into []MarketRow.
-func loadMarketsMerged(ctx context.Context, lc *internal.LighterClient) ([]MarketRow, error) {
-	rawDetails, err := lc.OrderBookDetails(ctx)
+func loadMarketsMerged(ctx context.Context, client *adapterlighter.Client) ([]MarketRow, error) {
+	markets, err := client.Markets(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	var details lighterMarketsResponse
-	if err := json.Unmarshal(rawDetails, &details); err != nil {
-		return nil, err
+	rows := make([]MarketRow, 0, len(markets))
+	for _, market := range markets {
+		rows = append(rows, MarketRow{
+			Symbol:          market.Symbol,
+			MarketID:        market.MarketID,
+			Status:          market.Status,
+			IndexPrice:      market.IndexPrice,
+			MarkPrice:       market.MarkPrice,
+			Change24hPct:    market.Change24h,
+			OpenInterestUsd: market.OIUSD,
+			Volume24hUsd:    market.VolumeUSD,
+			FundingRate8h:   market.FundingRate,
+		})
 	}
-
-	statsMap, err := fetchStatsMap(ctx, lc)
-	if err != nil {
-		log.Printf("fetchStatsMap error: %v", err)
-	}
-
-	fundingMap, err := fetchFundingMap(ctx, lc)
-	if err != nil {
-		log.Printf("fetchFundingMap error: %v", err)
-	}
-
-	rows := details.OrderBookDetails
-
-	for i := range rows {
-		m := &rows[i]
-
-		if statsMap != nil {
-			if st, ok := statsMap[m.Symbol]; ok {
-				price := st.LastTradePrice
-				m.IndexPrice = price
-				m.MarkPrice = price
-				m.Change24hPct = st.DailyPriceChange
-				m.Volume24hUsd = st.DailyQuoteTokenVolume
-			}
-		}
-
-		px := m.MarkPrice
-		if px == 0 {
-			px = m.IndexPrice
-		}
-		if px != 0 {
-			m.OpenInterestUsd = m.OpenInterest * px
-		} else {
-			m.OpenInterestUsd = 0
-		}
-
-		if fundingMap != nil {
-			if rate, ok := fundingMap[m.Symbol]; ok {
-				m.FundingRate8h = rate
-			}
-		}
-	}
-
 	return rows, nil
 }
 
-// ----- /api/trade/order handler (stubbed execution) -----
+func buildOriginalScanner(rows []MarketRow, now time.Time) internal.MarketScannerResponse {
+	inputs := make([]internal.MarketScannerInput, 0, len(rows))
+	for _, row := range rows {
+		inputs = append(inputs, internal.MarketScannerInput{
+			Symbol:          row.Symbol,
+			MarketID:        row.MarketID,
+			Status:          row.Status,
+			IndexPrice:      row.IndexPrice,
+			MarkPrice:       row.MarkPrice,
+			Change24hPct:    row.Change24hPct,
+			OpenInterestUsd: row.OpenInterestUsd,
+			Volume24hUsd:    row.Volume24hUsd,
+			FundingRate8h:   row.FundingRate8h,
+		})
+	}
+	return internal.BuildMarketScanner(inputs, now)
+}
 
-func handleTradeOrder(lc *internal.LighterClient) http.HandlerFunc {
+func buildLiveLiteScanner(snapshot livelite.Snapshot, now time.Time) internal.MarketScannerResponse {
+	rows := make([]internal.MarketScannerRow, 0, len(snapshot.Markets))
+	bySymbol := make(map[string]internal.MarketScannerRow, len(snapshot.Markets))
+	longEntries := make(map[string]liveliteEntryView, len(snapshot.LongEntries))
+	shortEntries := make(map[string]liveliteEntryView, len(snapshot.ShortEntries))
+	for _, entry := range snapshot.LongEntries {
+		longEntries[strings.ToUpper(entry.Symbol)] = liveliteEntryView{entry}
+	}
+	for _, entry := range snapshot.ShortEntries {
+		shortEntries[strings.ToUpper(entry.Symbol)] = liveliteEntryView{entry}
+	}
+	for _, row := range snapshot.Markets {
+		scannerRow := toScannerRow(row, longEntries[strings.ToUpper(row.Symbol)], shortEntries[strings.ToUpper(row.Symbol)])
+		rows = append(rows, scannerRow)
+		bySymbol[strings.ToUpper(scannerRow.Symbol)] = scannerRow
+	}
+
+	qualified := make([]internal.MarketScannerRow, 0, len(rows))
+	for i := range rows {
+		rows[i].Qualified = scannerSoftQualified(rows[i])
+		bySymbol[strings.ToUpper(rows[i].Symbol)] = rows[i]
+		if rows[i].Qualified {
+			qualified = append(qualified, rows[i])
+		}
+	}
+	sort.Slice(qualified, func(i, j int) bool {
+		if qualified[i].InPlayScore == qualified[j].InPlayScore {
+			return qualified[i].Volume24hUsd > qualified[j].Volume24hUsd
+		}
+		return qualified[i].InPlayScore > qualified[j].InPlayScore
+	})
+
+	inPlay := mapCandidatesToScannerRows(snapshot.Candidates, bySymbol, "")
+	longs := mapCandidatesToScannerRows(snapshot.Candidates, bySymbol, "LONG")
+	shorts := mapCandidatesToScannerRows(snapshot.Candidates, bySymbol, "SHORT")
+	if len(inPlay) == 0 {
+		inPlay = softTopScannerRows(rows, 6, func(row internal.MarketScannerRow) bool {
+			return row.InPlayScore > 0
+		}, func(left, right internal.MarketScannerRow) bool {
+			if left.InPlayScore == right.InPlayScore {
+				return left.Volume24hUsd > right.Volume24hUsd
+			}
+			return left.InPlayScore > right.InPlayScore
+		})
+	}
+	if len(longs) == 0 {
+		longs = softTopScannerRows(rows, 6, func(row internal.MarketScannerRow) bool {
+			return row.LongScore > 0
+		}, func(left, right internal.MarketScannerRow) bool {
+			if left.LongScore == right.LongScore {
+				return left.InPlayScore > right.InPlayScore
+			}
+			return left.LongScore > right.LongScore
+		})
+	}
+	if len(shorts) == 0 {
+		shorts = softTopScannerRows(rows, 6, func(row internal.MarketScannerRow) bool {
+			return row.ShortScore > 0
+		}, func(left, right internal.MarketScannerRow) bool {
+			if left.ShortScore == right.ShortScore {
+				return left.InPlayScore > right.InPlayScore
+			}
+			return left.ShortScore > right.ShortScore
+		})
+	}
+
+	generatedAt := now.Unix()
+	if !snapshot.GeneratedAt.IsZero() {
+		generatedAt = snapshot.GeneratedAt.Unix()
+	}
+	return internal.MarketScannerResponse{
+		GeneratedAt: generatedAt,
+		Markets:     rows,
+		Qualified:   qualified,
+		InPlay:      inPlay,
+		Longs:       longs,
+		Shorts:      shorts,
+	}
+}
+
+func mapCandidatesToScannerRows(candidates []livelite.Candidate, bySymbol map[string]internal.MarketScannerRow, side string) []internal.MarketScannerRow {
+	filtered := make([]livelite.Candidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		if side != "" && !strings.EqualFold(candidate.Side, side) {
+			continue
+		}
+		filtered = append(filtered, candidate)
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].Priority == filtered[j].Priority {
+			return filtered[i].Score > filtered[j].Score
+		}
+		return filtered[i].Priority > filtered[j].Priority
+	})
+
+	out := make([]internal.MarketScannerRow, 0, 6)
+	seen := make(map[string]struct{}, 6)
+	for _, candidate := range filtered {
+		symbol := strings.ToUpper(candidate.Symbol)
+		if _, ok := seen[symbol]; ok {
+			continue
+		}
+		row, ok := bySymbol[symbol]
+		if !ok {
+			continue
+		}
+		out = append(out, row)
+		seen[symbol] = struct{}{}
+		if len(out) == 6 {
+			break
+		}
+	}
+	return out
+}
+
+func topScannerRows(rows []market.Scored, limit int) []internal.MarketScannerRow {
+	out := make([]internal.MarketScannerRow, 0, limit)
+	for _, row := range rows {
+		out = append(out, toScannerRow(row, liveliteEntryView{}, liveliteEntryView{}))
+		if len(out) == limit {
+			break
+		}
+	}
+	return out
+}
+
+func scannerBias(row market.Scored) string {
+	if row.LongScore-row.ShortScore >= 8 && row.LongScore >= 60 {
+		return "long"
+	}
+	if row.ShortScore-row.LongScore >= 8 && row.ShortScore >= 60 {
+		return "short"
+	}
+	return "neutral"
+}
+
+func scannerReason(row market.Scored, bias string) string {
+	reasons := make([]string, 0, 5)
+	switch {
+	case row.VolumeRank >= 70 || row.OIRank >= 70 || row.VolumeRatio >= 2:
+		reasons = append(reasons, "high activity")
+	case row.VolumeRatio >= 1:
+		reasons = append(reasons, "steady flow")
+	}
+
+	switch row.Regime {
+	case "continuation_long":
+		reasons = append(reasons, "trend up")
+	case "continuation_short":
+		reasons = append(reasons, "trend down")
+	case "countertrend_long":
+		reasons = append(reasons, "countertrend long")
+	case "countertrend_short":
+		reasons = append(reasons, "countertrend short")
+	case "exhaustion_risk":
+		reasons = append(reasons, "exhaustion risk")
+	default:
+		if row.Change24h >= 1 {
+			reasons = append(reasons, "trend up")
+		} else if row.Change24h <= -1 {
+			reasons = append(reasons, "trend down")
+		}
+	}
+
+	if row.BasisPct >= 0.02 {
+		reasons = append(reasons, "mark above index")
+	} else if row.BasisPct <= -0.02 {
+		reasons = append(reasons, "mark below index")
+	}
+
+	switch {
+	case hasAnyFlag(row.DataFlags, "missing_funding", "stale_funding"):
+		reasons = append(reasons, "funding stale")
+	case math.Abs(row.FundingRate) >= 0.001:
+		reasons = append(reasons, "crowded funding")
+	default:
+		reasons = append(reasons, "funding calm")
+	}
+
+	switch {
+	case hasAnyFlag(row.DataFlags, "stale_book", "missing_topbook", "spread_hard", "slippage_high"):
+		reasons = append(reasons, "execution watch")
+	case bias != "neutral" && row.Confidence >= 0.75 && row.Completeness >= 0.75:
+		reasons = append(reasons, "high confidence")
+	}
+
+	if len(reasons) == 0 {
+		reasons = append(reasons, "waiting for expansion")
+	}
+	if len(reasons) > 4 {
+		reasons = reasons[:4]
+	}
+	return strings.Join(reasons, ", ")
+}
+
+func hasAnyFlag(flags []string, names ...string) bool {
+	if len(flags) == 0 {
+		return false
+	}
+	lookup := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		lookup[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+	}
+	for _, flag := range flags {
+		if _, ok := lookup[strings.ToLower(strings.TrimSpace(flag))]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func roundedInt(value float64) int {
+	return int(math.Round(value))
+}
+
+type liveliteEntryView struct {
+	inplay.Entry
+}
+
+func toScannerRow(row market.Scored, longEntry, shortEntry liveliteEntryView) internal.MarketScannerRow {
+	bias := scannerBias(row)
+	last := row.LastPrice
+	if last <= 0 {
+		last = row.MarkPrice
+	}
+	if last <= 0 {
+		last = row.IndexPrice
+	}
+	open24h := impliedOpen24h(last, row.Change24h)
+
+	return internal.MarketScannerRow{
+		Symbol:          row.Symbol,
+		MarketID:        row.MarketID,
+		Status:          row.Status,
+		IndexPrice:      row.IndexPrice,
+		MarkPrice:       row.MarkPrice,
+		LastPrice:       last,
+		Open24hPrice:    open24h,
+		Change24hPct:    row.Change24h,
+		OpenInterestUsd: row.OIUSD,
+		Volume24hUsd:    row.VolumeUSD,
+		FundingRate8h:   row.FundingRate,
+		BasisPct:        row.BasisPct,
+		InPlayScore:     roundedInt(row.InPlayScore),
+		LongScore:       roundedInt(row.LongScore),
+		ShortScore:      roundedInt(row.ShortScore),
+		Score:           row.Score,
+		NormalizedScore: row.NormalizedScore,
+		Grade:           scannerGrade(row, bias, longEntry, shortEntry),
+		Confidence:      row.Confidence,
+		Completeness:    row.Completeness,
+		Regime:          row.Regime,
+		Qualified:       row.Eligible,
+		Bias:            bias,
+		Reason:          scannerReason(row, bias),
+		DataFlags:       append([]string{}, row.DataFlags...),
+		LongGrade:       entryGrade(longEntry, row.GradeLong),
+		ShortGrade:      entryGrade(shortEntry, row.GradeShort),
+		LongState:       entryState(longEntry, row, "long"),
+		ShortState:      entryState(shortEntry, row, "short"),
+		LongSlope:       longEntry.ScoreSlope,
+		ShortSlope:      shortEntry.ScoreSlope,
+		LongRank:        longEntry.Rank,
+		ShortRank:       shortEntry.Rank,
+		LongMomentum:    longEntry.Momentum,
+		ShortMomentum:   shortEntry.Momentum,
+	}
+}
+
+func entryGrade(entry liveliteEntryView, fallback string) string {
+	if strings.TrimSpace(entry.CurrentGrade) != "" {
+		return entry.CurrentGrade
+	}
+	return fallback
+}
+
+func entryState(entry liveliteEntryView, row market.Scored, side string) string {
+	if strings.TrimSpace(string(entry.State)) != "" {
+		return string(entry.State)
+	}
+	switch row.Regime {
+	case "continuation_long":
+		if side == "long" {
+			return "heating"
+		}
+		return "cooling"
+	case "continuation_short":
+		if side == "short" {
+			return "heating"
+		}
+		return "cooling"
+	case "countertrend_long", "countertrend_short":
+		return "balanced"
+	case "exhaustion_risk":
+		return "cooling"
+	default:
+		return "balanced"
+	}
+}
+
+func scannerGrade(row market.Scored, bias string, longEntry, shortEntry liveliteEntryView) string {
+	switch strings.ToLower(bias) {
+	case "long":
+		return entryGrade(longEntry, row.GradeLong)
+	case "short":
+		return entryGrade(shortEntry, row.GradeShort)
+	default:
+		if row.Grade != "" {
+			return row.Grade
+		}
+		if row.LongScore >= row.ShortScore {
+			return entryGrade(longEntry, row.GradeLong)
+		}
+		return entryGrade(shortEntry, row.GradeShort)
+	}
+}
+
+func impliedOpen24h(last, change24h float64) float64 {
+	if last <= 0 {
+		return 0
+	}
+	denom := 1 + (change24h / 100)
+	if denom == 0 {
+		return 0
+	}
+	return last / denom
+}
+
+func scannerSoftQualified(row internal.MarketScannerRow) bool {
+	if !strings.EqualFold(row.Status, "active") {
+		return false
+	}
+	if row.MarkPrice <= 0 || row.IndexPrice <= 0 {
+		return false
+	}
+	if row.Volume24hUsd <= 0 || row.OpenInterestUsd <= 0 {
+		return false
+	}
+	bestConfluence := maxInt(row.LongScore, row.ShortScore)
+	if bestConfluence >= 60 {
+		return true
+	}
+	return row.InPlayScore >= 45 && bestConfluence >= 50
+}
+
+func softTopScannerRows(
+	rows []internal.MarketScannerRow,
+	limit int,
+	keep func(internal.MarketScannerRow) bool,
+	less func(left, right internal.MarketScannerRow) bool,
+) []internal.MarketScannerRow {
+	candidates := make([]internal.MarketScannerRow, 0, len(rows))
+	for _, row := range rows {
+		if !keep(row) {
+			continue
+		}
+		candidates = append(candidates, row)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return less(candidates[i], candidates[j])
+	})
+	if limit > 0 && len(candidates) > limit {
+		return candidates[:limit]
+	}
+	return candidates
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func protectionFromRequest(req OrderRequest) *internal.ProtectionOrders {
+	if req.StopLoss == nil && req.TakeProfit == nil && req.TakeProfit2 == nil {
+		return nil
+	}
+	protection := &internal.ProtectionOrders{}
+	if req.StopLoss != nil {
+		protection.StopLossPrice = *req.StopLoss
+	}
+	if req.TakeProfit != nil {
+		protection.TakeProfit1 = *req.TakeProfit
+	}
+	if req.TakeProfit2 != nil {
+		protection.TakeProfit2 = *req.TakeProfit2
+	}
+	return protection
+}
+
+// ----- /api/trade/order handler -----
+
+func handleTradeOrder(lc *internal.LighterClient, liveTrader *internal.LighterLiveTrader, executionMode string, requireProtection bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -273,8 +689,6 @@ func handleTradeOrder(lc *internal.LighterClient) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 			return
 		}
-
-		// TODO: wire lc.PlaceOrder once we implement signing
 
 		if req.Symbol == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "symbol is required"})
@@ -301,45 +715,110 @@ func handleTradeOrder(lc *internal.LighterClient) http.HandlerFunc {
 			})
 			return
 		}
-
-		log.Printf("NEW ORDER (stub): %+v", req)
-
-		devOrderID := fmt.Sprintf("dev-%d", time.Now().UnixNano())
 		now := time.Now().Unix()
 
+		priceValue := 0.0
+		if req.Price != nil {
+			priceValue = *req.Price
+		}
+		sizeUSD := 0.0
+		if req.SizeUSD != nil {
+			sizeUSD = *req.SizeUSD
+		}
+		sizeContracts := 0.0
+		if req.SizeContracts != nil {
+			sizeContracts = *req.SizeContracts
+		}
+
+		if executionMode == "live" {
+			if liveTrader == nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+					"error": "live execution is enabled but the Lighter live trader is not configured correctly",
+				})
+				return
+			}
+			if requireProtection && (req.StopLoss == nil || req.TakeProfit == nil) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": "live execution requires stop_loss and take_profit protection",
+				})
+				return
+			}
+			if req.ReduceOnly && (req.StopLoss != nil || req.TakeProfit != nil || req.TakeProfit2 != nil) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": "reduce_only orders cannot attach new protection brackets",
+				})
+				return
+			}
+
+			receipt, err := liveTrader.PlaceOrder(r.Context(), internal.LiveOrderRequest{
+				Symbol:           req.Symbol,
+				Side:             req.Side,
+				Type:             req.Type,
+				Price:            priceValue,
+				HasPrice:         req.Price != nil,
+				SizeUSD:          sizeUSD,
+				HasSizeUSD:       req.SizeUSD != nil,
+				SizeContracts:    sizeContracts,
+				HasSizeContracts: req.SizeContracts != nil,
+				Leverage:         req.Leverage,
+				ReduceOnly:       req.ReduceOnly,
+				ClientID:         req.ClientID,
+				Protection:       protectionFromRequest(req),
+			})
+			if err != nil {
+				log.Printf("live order error: %v", err)
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				return
+			}
+
+			resp := OrderResponse{
+				OrderID: receipt.TxHash,
+				Status:  "submitted_live",
+				Message: receipt.Message,
+				Request: req,
+			}
+
+			orderLogMu.Lock()
+			orderLog = append(orderLog, OrderRow{
+				OrderID:        receipt.TxHash,
+				Symbol:         receipt.Symbol,
+				Side:           req.Side,
+				Type:           req.Type,
+				Status:         "submitted_live",
+				Price:          receipt.SubmittedPrice,
+				SizeUsd:        receipt.SizeUSD,
+				SizeContracts:  receipt.BaseAmount,
+				Leverage:       receipt.Leverage,
+				ReduceOnly:     req.ReduceOnly,
+				ClientID:       req.ClientID,
+				CreatedAtEpoch: now,
+			})
+			orderLogMu.Unlock()
+
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+
+		log.Printf("NEW ORDER (paper stub): %+v", req)
+
+		devOrderID := fmt.Sprintf("dev-%d", time.Now().UnixNano())
 		resp := OrderResponse{
 			OrderID: devOrderID,
 			Status:  "accepted",
-			Message: "stubbed order (not sent to exchange yet)",
+			Message: "paper execution mode: order stored locally only",
 			Request: req,
 		}
 
-		// add to in-memory order log so the UI can see "Working & Recent Orders"
 		orderLogMu.Lock()
 		orderLog = append(orderLog, OrderRow{
-			OrderID: devOrderID,
-			Symbol:  req.Symbol,
-			Side:    req.Side,
-			Type:    req.Type,
-			Status:  "open",
-			Price: func() float64 {
-				if req.Price != nil {
-					return *req.Price
-				}
-				return 0
-			}(),
-			SizeUsd: func() float64 {
-				if req.SizeUSD != nil {
-					return *req.SizeUSD
-				}
-				return 0
-			}(),
-			SizeContracts: func() float64 {
-				if req.SizeContracts != nil {
-					return *req.SizeContracts
-				}
-				return 0
-			}(),
+			OrderID:        devOrderID,
+			Symbol:         req.Symbol,
+			Side:           req.Side,
+			Type:           req.Type,
+			Status:         "open",
+			Price:          priceValue,
+			SizeUsd:        sizeUSD,
+			SizeContracts:  sizeContracts,
 			Leverage:       req.Leverage,
 			ReduceOnly:     req.ReduceOnly,
 			ClientID:       req.ClientID,
@@ -357,6 +836,35 @@ func main() {
 	loadEnv()
 
 	lc := internal.NewLighterClientFromEnv()
+	lighterAdapter := adapterlighter.NewFromCore(lc, nil)
+	executionMode := strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTER_EXECUTION_MODE")))
+	if executionMode == "" {
+		executionMode = "paper"
+	}
+	requireProtection := true
+	if raw := strings.TrimSpace(os.Getenv("REQUIRE_PROTECTION")); raw != "" {
+		requireProtection = strings.EqualFold(raw, "true")
+	}
+	liveTrader, err := internal.NewLighterLiveTraderFromEnv(lc)
+	if err != nil {
+		log.Printf("live trader init error: %v", err)
+	} else if liveTrader != nil {
+		lighterAdapter = adapterlighter.NewFromCore(lc, liveTrader)
+	}
+	scannerRuntimeCfg := livelite.LoadConfigFromEnv()
+	scannerRuntimeCfg.EnableExecution = false
+	scannerRuntimeCfg.DryRun = true
+	scannerRuntimeCfg.EventStdout = false
+	scannerRuntime := livelite.NewRuntime(lighterAdapter, scannerRuntimeCfg)
+	botCfg := internal.LoadBotConfigFromEnv()
+	bot := internal.NewBotEngine(lc, botCfg)
+	if botCfg.Enabled {
+		if err := bot.Start(); err != nil {
+			log.Printf("bot start error: %v", err)
+		} else {
+			log.Printf("bot engine started in %s mode", botCfg.Mode)
+		}
+	}
 	mux := http.NewServeMux()
 
 	// health
@@ -375,7 +883,7 @@ func main() {
 
 	// ----- markets -----
 	mux.HandleFunc("/api/markets", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := loadMarketsMerged(r.Context(), lc)
+		rows, err := loadMarketsMerged(r.Context(), lighterAdapter)
 		if err != nil {
 			log.Printf("/api/markets error: %v", err)
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -385,13 +893,23 @@ func main() {
 	})
 
 	mux.HandleFunc("/api/markets/live", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := loadMarketsMerged(r.Context(), lc)
+		rows, err := loadMarketsMerged(r.Context(), lighterAdapter)
 		if err != nil {
 			log.Printf("/api/markets/live error: %v", err)
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, rows)
+	})
+
+	mux.HandleFunc("/api/markets/scanner", func(w http.ResponseWriter, r *http.Request) {
+		snapshot, err := scannerRuntime.Scan(r.Context())
+		if err != nil {
+			log.Printf("/api/markets/scanner error: %v", err)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, buildLiveLiteScanner(snapshot, time.Now()))
 	})
 
 	// ----- ws markets -----
@@ -416,7 +934,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				rows, err := loadMarketsMerged(ctx, lc)
+				rows, err := loadMarketsMerged(ctx, lighterAdapter)
 				if err != nil {
 					log.Printf("ws loadMarketsMerged error: %v", err)
 					return
@@ -514,7 +1032,7 @@ func main() {
 		}
 
 		// Map symbol -> mark price from merged markets
-		markets, err := loadMarketsMerged(r.Context(), lc)
+		markets, err := loadMarketsMerged(r.Context(), lighterAdapter)
 		if err != nil {
 			log.Printf("loadMarketsMerged error in positions: %v", err)
 		}
@@ -602,7 +1120,9 @@ func main() {
 	})
 
 	// ----- trade order -----
-	mux.HandleFunc("/api/trade/order", handleTradeOrder(lc))
+	mux.HandleFunc("/api/trade/order", handleTradeOrder(lc, liveTrader, executionMode, requireProtection))
+	mux.HandleFunc("/api/bot/status", bot.HandleStatus)
+	mux.HandleFunc("/api/bot/control", bot.HandleControl)
 
 	handler := withCORS(mux)
 

@@ -3,3 +3,8 @@ frontend/.next/
 frontend/.env*
 backend/bin/
 .env
+backend/.gocache/
+backend/cmd/logs/*.jsonl
+output/
+tmp/
+api_pk copy.md

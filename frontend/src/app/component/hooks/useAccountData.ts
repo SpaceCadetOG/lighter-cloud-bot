@@ -52,6 +52,11 @@ type AccountHook = {
   refresh: () => Promise<void>;
 };
 
+function getErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return "Unknown error";
+}
+
 export function useAccountData(): AccountHook {
   const [summary, setSummary] = useState<AccountSummary | null>(null);
   const [positions, setPositions] = useState<PositionRow[]>([]);
@@ -91,9 +96,9 @@ export function useAccountData(): AccountHook {
       setSummary(summaryJson);
       setPositions(posJson.positions || []);
       setOrders(ordJson.orders || []);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("useAccountData error:", err);
-      setError(err?.message ?? "Unknown error");
+      setError(getErrorMessage(err));
     } finally {
       setLoading(false);
     }

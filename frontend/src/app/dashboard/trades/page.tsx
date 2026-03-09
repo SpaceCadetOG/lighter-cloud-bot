@@ -3,6 +3,7 @@
 import React from "react";
 import { useAccountData } from "../../component/hooks/useAccountData";
 import type { PositionRow, OrderRow } from "../../component/hooks/useAccountData";
+import EngineCard from "../../component/EngineCard";
 
 function formatUsd(n: number | undefined | null): string {
   if (n == null || Number.isNaN(n)) return "$0.00";
@@ -38,6 +39,8 @@ export default function TradesPage() {
             <div className="text-xs opacity-80 mt-1">{error}</div>
           </div>
         )}
+
+        <EngineCard />
 
         <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1.2fr)]">
           {/* Left: positions + orders */}
